@@ -281,19 +281,57 @@ defmodule Gavel.Auctions.EngineTest do
       {live, _} = bid!(s2, @cy, 7_000, DateTime.add(@ends, -30, :second), "c")
 
       entries = [
-        {@ana, 5_000, "a", @t0},
-        {@ben, 2_000, "b", DateTime.add(@t0, 1, :second)},
-        {@cy, 7_000, "c", DateTime.add(@ends, -30, :second)}
+        {1, @ana, 5_000, "a", @t0},
+        {2, @ben, 2_000, "b", DateTime.add(@t0, 1, :second)},
+        {3, @cy, 7_000, "c", DateTime.add(@ends, -30, :second)}
       ]
 
       assert {:ok, ^live} = Engine.replay(state(), entries)
     end
 
     test "refuses a log the rules would not have accepted" do
-      entries = [{@ana, 5_000, nil, @t0}, {@ben, 10, nil, @t0}]
+      entries = [{1, @ana, 5_000, nil, @t0}, {2, @ben, 10, nil, @t0}]
 
       assert {:error, {:unreplayable, 2, {:error, {:bid_too_low, _}}}} =
                Engine.replay(state(), entries)
+    end
+
+    test "fails loudly on a gap instead of renumbering the row" do
+      entries = [{1, @ana, 5_000, nil, @t0}, {3, @ben, 6_000, nil, @t0}]
+
+      assert {:error, {:unreplayable, 2, {:unexpected_seq, 3}}} =
+               Engine.replay(state(), entries)
+    end
+
+    test "fails on a repeated or reordered sequence number" do
+      assert {:error, {:unreplayable, 2, {:unexpected_seq, 1}}} =
+               Engine.replay(state(), [{1, @ana, 5_000, nil, @t0}, {1, @ben, 6_000, nil, @t0}])
+
+      assert {:error, {:unreplayable, 1, {:unexpected_seq, 2}}} =
+               Engine.replay(state(), [{2, @ana, 5_000, nil, @t0}])
+    end
+  end
+
+  describe "idempotency key scope and validation" do
+    test "a key only deduplicates the bidder who used it" do
+      {s, _} = bid!(state(), @ana, 5_000, @t0, "shared")
+
+      # Ben reusing Ana's key string must not be treated as a retry of Ana's bid.
+      assert {:ok, s, %{outcome: :outbid}} = Engine.place_bid(s, @ben, 2_000, "shared", @t0)
+      assert s.keys == %{{"ana", "shared"} => :leading, {"ben", "shared"} => :outbid}
+      assert {:duplicate, :outbid} = Engine.place_bid(s, @ben, 2_000, "shared", @t0)
+      assert {:duplicate, :leading} = Engine.place_bid(s, @ana, 5_000, "shared", @t0)
+    end
+
+    test "only short strings of safe characters are accepted" do
+      for good <- [nil, "a", "k-1_B", Ecto.UUID.generate(), String.duplicate("x", 64)] do
+        assert Engine.valid_key?(good)
+      end
+
+      for bad <- [123, :atom, %{}, ["k"], "", String.duplicate("x", 65), "has space", "a/b", "ü"] do
+        refute Engine.valid_key?(bad)
+        assert {:error, :invalid_key} = Engine.place_bid(state(), @ana, 5_000, bad, @t0)
+      end
     end
   end
 end

@@ -146,6 +146,20 @@ defmodule GavelWeb.AuctionLiveTest do
       assert [_only_one] = Auctions.list_bids(auction.id)
     end
 
+    test "a forged or malformed idempotency key is refused without harming the auction",
+         %{conn: conn, auction: auction, ana: ana} do
+      {:ok, view, _} = conn |> log_in(ana) |> live(~p"/auctions/#{auction.id}")
+      pid = Runtime.whereis(auction.id)
+
+      for bad <- [["list"], %{"a" => "b"}, String.duplicate("k", 5_000), "a b"] do
+        html = render_hook(view, "place_bid", %{"bid" => %{"amount" => "20.00", "key" => bad}})
+        assert html =~ "out of date"
+      end
+
+      assert Auctions.list_bids(auction.id) == []
+      assert Runtime.whereis(auction.id) == pid
+    end
+
     test "a forged amount cannot get around validation", %{conn: conn, auction: auction, ana: ana} do
       {:ok, view, _} = conn |> log_in(ana) |> live(~p"/auctions/#{auction.id}")
       html = render_hook(view, "place_bid", %{"unexpected" => "shape"})

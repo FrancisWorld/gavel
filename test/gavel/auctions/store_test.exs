@@ -61,6 +61,28 @@ defmodule Gavel.Auctions.StoreTest do
       assert ana.id == row.bidder_id
     end
 
+    test "the database refuses a sequence gap but reports a stale duplicate separately",
+         %{auction: auction, ana: ana} do
+      attrs = %{
+        auction_id: auction.id,
+        bidder_id: ana.id,
+        leader_after_id: ana.id,
+        max_amount: 6_000,
+        outcome: :raised,
+        price_after: 1_000,
+        ends_at_after: auction.ends_at,
+        placed_at: DateTime.utc_now()
+      }
+
+      assert {:error, gap} = %Bid{} |> Bid.changeset(Map.put(attrs, :seq, 3)) |> Repo.insert()
+      assert %{seq: ["is invalid"]} = errors_on(gap)
+
+      assert {:error, dup} = %Bid{} |> Bid.changeset(Map.put(attrs, :seq, 1)) |> Repo.insert()
+      assert %{auction_id: ["has already been taken"]} = errors_on(dup)
+
+      assert {:ok, _} = %Bid{} |> Bid.changeset(Map.put(attrs, :seq, 2)) |> Repo.insert()
+    end
+
     test "the database enforces money rules independently of the application", %{seller: seller} do
       assert_raise Postgrex.Error, ~r/starting_price_positive/, fn ->
         Repo.query!(

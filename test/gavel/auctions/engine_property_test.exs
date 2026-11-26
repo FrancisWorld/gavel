@@ -164,7 +164,7 @@ defmodule Gavel.Auctions.EnginePropertyTest do
   property "replaying the accepted submissions rebuilds exactly the live state" do
     check all(state <- terms(), steps <- list_of(step(), max_length: 40), max_runs: 300) do
       {final, accepted} = run(state, steps)
-      entries = Enum.map(accepted, fn {p, now} -> {p.bidder, p.max_amount, p.key, now} end)
+      entries = Enum.map(accepted, fn {p, now} -> {p.seq, p.bidder, p.max_amount, p.key, now} end)
 
       assert {:ok, ^final} = Engine.replay(state, entries)
     end

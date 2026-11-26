@@ -5,7 +5,7 @@ defmodule Gavel.Auctions.ServerTest do
   @moduletag capture_log: true
 
   alias Gavel.Auctions
-  alias Gavel.Auctions.{Auction, Bid, Events, Runtime, State, Store, Telemetry}
+  alias Gavel.Auctions.{Auction, Bid, Events, Recovery, Runtime, State, Store, Telemetry}
 
   setup do
     seller = bidder_fixture("Seller")
@@ -158,6 +158,77 @@ defmodule Gavel.Auctions.ServerTest do
     end
   end
 
+  describe "idempotency key scope and validation" do
+    test "another bidder reusing a key cannot suppress a bid", ctx do
+      auction = auction_fixture(ctx.seller)
+
+      assert {:ok, %{duplicate: false}} = Auctions.place_bid(auction.id, ctx.ana, 5_000, "shared")
+
+      assert {:ok, %{duplicate: false, outcome: :outbid}} =
+               Auctions.place_bid(auction.id, ctx.ben, 2_000, "shared")
+
+      assert [%{bidder_id: a}, %{bidder_id: b}] = bid_rows(auction.id)
+      assert {a, b} == {ctx.ana.id, ctx.ben.id}
+
+      # ...and the scoping survives a rebuild from the log.
+      old = kill(auction.id)
+      wait_for_restart(auction.id, old)
+      assert {:ok, %{duplicate: true}} = Auctions.place_bid(auction.id, ctx.ben, 2_000, "shared")
+      assert {:ok, %{duplicate: true}} = Auctions.place_bid(auction.id, ctx.ana, 5_000, "shared")
+      assert length(bid_rows(auction.id)) == 2
+    end
+
+    test "the database scopes the unique index to the bidder", ctx do
+      auction = auction_fixture(ctx.seller)
+      {:ok, _} = Auctions.place_bid(auction.id, ctx.ana, 5_000, "shared")
+      {:ok, _} = Auctions.place_bid(auction.id, ctx.ben, 2_000, "shared")
+
+      assert_raise Ecto.ConstraintError,
+                   ~r/bids_auction_id_bidder_id_idempotency_key_index/,
+                   fn ->
+                     Repo.insert!(%Bid{
+                       auction_id: auction.id,
+                       bidder_id: ctx.ana.id,
+                       leader_after_id: ctx.ana.id,
+                       seq: 3,
+                       max_amount: 9_000,
+                       idempotency_key: "shared",
+                       outcome: :raised,
+                       price_after: 2_100,
+                       ends_at_after: auction.ends_at,
+                       placed_at: DateTime.utc_now()
+                     })
+                   end
+    end
+
+    test "malformed keys are refused before reaching the process or the database", ctx do
+      auction = auction_fixture(ctx.seller)
+      pid = Runtime.whereis(auction.id)
+
+      for bad <- [123, :key, %{"a" => 1}, ["k"], "", String.duplicate("k", 65), "bad key!"] do
+        assert {:error, :invalid_key} = Auctions.place_bid(auction.id, ctx.ana, 5_000, bad)
+      end
+
+      assert bid_rows(auction.id) == []
+      assert Runtime.whereis(auction.id) == pid
+      assert Process.alive?(pid)
+    end
+
+    test "the process also guards itself when called directly with a bad key", ctx do
+      auction = auction_fixture(ctx.seller)
+      pid = Runtime.whereis(auction.id)
+      bidder = %{id: ctx.ana.id, name: "Ana"}
+
+      for bad <- [123, String.duplicate("k", 10_000)] do
+        assert {:error, :invalid_key} = GenServer.call(pid, {:place_bid, bidder, 5_000, bad})
+      end
+
+      assert Process.alive?(pid)
+      assert Runtime.whereis(auction.id) == pid
+      assert {:ok, _} = Auctions.place_bid(auction.id, ctx.ana, 5_000, "fine")
+    end
+  end
+
   describe "crash recovery" do
     test "a killed process comes back with the same state, rebuilt from the log", ctx do
       auction = auction_fixture(ctx.seller, reserve_price: 3_000)
@@ -255,6 +326,45 @@ defmodule Gavel.Auctions.ServerTest do
 
       assert {:ok, %{outcome: :leading}} = Auctions.place_bid(auction.id, ctx.ana, 4_000)
       assert [1, 2, 3] = Enum.map(bid_rows(auction.id), & &1.seq)
+    end
+
+    test "a log with a sequence gap refuses to start and is logged", ctx do
+      import ExUnit.CaptureLog
+
+      auction = auction_fixture(ctx.seller)
+      {:ok, _} = Auctions.place_bid(auction.id, ctx.ana, 2_000)
+      kill_without_restart(auction.id)
+
+      # Corrupt the log the way only a bypassed constraint could: seq 3 after seq 1.
+      Repo.query!("ALTER TABLE bids DISABLE TRIGGER bids_contiguous_seq")
+
+      Repo.insert!(%Bid{
+        auction_id: auction.id,
+        bidder_id: ctx.ben.id,
+        leader_after_id: ctx.ben.id,
+        seq: 3,
+        max_amount: 5_000,
+        outcome: :leading,
+        price_after: 2_100,
+        ends_at_after: auction.ends_at,
+        placed_at: DateTime.utc_now()
+      })
+
+      ref = :telemetry_test.attach_event_handlers(self(), [[:gavel, :auction, :unrecoverable]])
+
+      log =
+        capture_log(fn ->
+          assert Recovery.run() == 1
+          eventually(fn -> Runtime.whereis(auction.id) == nil end)
+        end)
+
+      assert log =~ "cannot be rebuilt"
+      assert log =~ "unexpected_seq, 3"
+
+      assert_receive {[:gavel, :auction, :unrecoverable], ^ref, _,
+                      %{reason: {:unreplayable, 2, {:unexpected_seq, 3}}}}
+
+      assert {:error, :unavailable} = Auctions.place_bid(auction.id, ctx.ana, 9_000)
     end
 
     test "a log that cannot be replayed stops the process instead of crash-looping", ctx do
