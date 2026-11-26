@@ -155,6 +155,7 @@ defmodule GavelWeb.AuctionLive.Show do
   defp error_message({:bid_too_low, minimum}), do: "Bid at least #{Money.format(minimum)}."
   defp error_message(:auction_closed), do: "This auction has ended."
   defp error_message(:seller_cannot_bid), do: "You cannot bid on your own auction."
+  defp error_message(:invalid_key), do: "That form is out of date. Reload the page and try again."
   defp error_message(:invalid_amount), do: "That amount is not accepted."
   defp error_message(:not_found), do: "That auction does not exist."
   defp error_message(_), do: "The bid could not be placed. Please try again."

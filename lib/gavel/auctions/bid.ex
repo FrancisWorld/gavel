@@ -54,8 +54,9 @@ defmodule Gavel.Auctions.Bid do
     |> foreign_key_constraint(:auction_id)
     |> foreign_key_constraint(:leader_after_id)
     |> unique_constraint([:auction_id, :seq], name: :bids_auction_id_seq_index)
-    |> unique_constraint([:auction_id, :idempotency_key],
-      name: :bids_auction_id_idempotency_key_index
+    |> check_constraint(:seq, name: :bids_seq_contiguous)
+    |> unique_constraint([:auction_id, :bidder_id, :idempotency_key],
+      name: :bids_auction_id_bidder_id_idempotency_key_index
     )
   end
 end

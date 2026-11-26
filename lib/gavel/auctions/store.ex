@@ -106,7 +106,8 @@ defmodule Gavel.Auctions.Store do
       join: bidder in assoc(b, :bidder),
       where: b.auction_id == ^auction_id,
       order_by: b.seq,
-      select: {%{id: bidder.id, name: bidder.name}, b.max_amount, b.idempotency_key, b.placed_at}
+      select:
+        {b.seq, %{id: bidder.id, name: bidder.name}, b.max_amount, b.idempotency_key, b.placed_at}
     )
     |> Repo.all()
   end

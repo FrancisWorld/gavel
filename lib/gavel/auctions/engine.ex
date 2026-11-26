@@ -32,6 +32,7 @@ defmodule Gavel.Auctions.Engine do
           :auction_closed
           | :invalid_amount
           | :seller_cannot_bid
+          | :invalid_key
           | {:bid_too_low, pos_integer()}
 
   @type close_result :: %{
@@ -47,8 +48,10 @@ defmodule Gavel.Auctions.Engine do
   def minimum_bid(%State{price: price, min_increment: inc}, _bidder_id), do: price + inc
 
   @doc """
-  Applies a bid. `key` is an optional idempotency key: resubmitting a key that was
-  already accepted returns `{:duplicate, outcome}` and changes nothing.
+  Applies a bid. `key` is an optional idempotency key (see `valid_key?/1`), scoped
+  to the bidder: the same bidder resubmitting a key that was already accepted gets
+  `{:duplicate, outcome}` and nothing changes, while another bidder using the same
+  string is unaffected. A malformed key is rejected with `:invalid_key`.
   """
   @spec place_bid(State.t(), State.bidder(), term(), String.t() | nil, DateTime.t()) ::
           {:ok, State.t(), Placement.t()}
@@ -58,7 +61,8 @@ defmodule Gavel.Auctions.Engine do
     do: {:error, :auction_closed}
 
   def place_bid(%State{} = state, bidder, max, key, now) do
-    with :new <- check_duplicate(state, key),
+    with :ok <- validate_key(key),
+         :new <- check_duplicate(state, bidder, key),
          :ok <- validate_amount(max),
          :ok <- validate_open(state, now),
          :ok <- validate_not_seller(state, bidder),
@@ -89,22 +93,45 @@ defmodule Gavel.Auctions.Engine do
 
   @doc """
   Rebuilds state by replaying stored bids over `initial` state. Each entry is a
-  `{bidder, max_amount, idempotency_key, placed_at}` tuple in sequence order.
+  `{seq, bidder, max_amount, idempotency_key, placed_at}` tuple in sequence order.
 
-  Returns an error naming the offending sequence number if the log contains a bid
+  The stored `seq` must be exactly one more than the bids replayed so far; a gap,
+  repeat or reordering is reported instead of being silently renumbered. Returns an
+  error naming the expected sequence number if the log contains such a row or a bid
   the rules would reject, which means the log is corrupt or the rules changed
   incompatibly.
   """
-  @spec replay(State.t(), [{State.bidder(), pos_integer(), String.t() | nil, DateTime.t()}]) ::
+  @type log_entry ::
+          {pos_integer(), State.bidder(), pos_integer(), String.t() | nil, DateTime.t()}
+  @spec replay(State.t(), [log_entry()]) ::
           {:ok, State.t()} | {:error, {:unreplayable, pos_integer(), term()}}
   def replay(%State{} = initial, entries) do
-    Enum.reduce_while(entries, {:ok, initial}, fn {bidder, max, key, placed_at}, {:ok, state} ->
-      case place_bid(state, bidder, max, key, placed_at) do
-        {:ok, new_state, _placement} -> {:cont, {:ok, new_state}}
-        other -> {:halt, {:error, {:unreplayable, state.bid_count + 1, other}}}
+    Enum.reduce_while(entries, {:ok, initial}, fn {seq, bidder, max, key, placed_at},
+                                                  {:ok, state} ->
+      expected = state.bid_count + 1
+
+      with true <- seq == expected or {:unexpected_seq, seq},
+           {:ok, new_state, _placement} <- place_bid(state, bidder, max, key, placed_at) do
+        {:cont, {:ok, new_state}}
+      else
+        {:unexpected_seq, _} = reason -> {:halt, {:error, {:unreplayable, expected, reason}}}
+        other -> {:halt, {:error, {:unreplayable, expected, other}}}
       end
     end)
   end
+
+  @key_pattern ~r/\A[A-Za-z0-9_-]{1,64}\z/
+
+  @doc """
+  Idempotency keys are `nil` or a string of 1 to 64 characters from `[A-Za-z0-9_-]`
+  (a UUID fits). Anything else is untrusted input and never reaches the log.
+  """
+  @spec valid_key?(term()) :: boolean()
+  def valid_key?(nil), do: true
+  def valid_key?(key) when is_binary(key), do: Regex.match?(@key_pattern, key)
+  def valid_key?(_), do: false
+
+  defp validate_key(key), do: if(valid_key?(key), do: :ok, else: {:error, :invalid_key})
 
   defp validate_amount(max) when is_integer(max) and max > 0 do
     if max <= Money.max_cents(), do: :ok, else: {:error, :invalid_amount}
@@ -119,14 +146,14 @@ defmodule Gavel.Auctions.Engine do
   defp validate_not_seller(%State{seller_id: id}, %{id: id}), do: {:error, :seller_cannot_bid}
   defp validate_not_seller(_state, _bidder), do: :ok
 
-  defp check_duplicate(%State{keys: keys}, key) when is_binary(key) do
+  defp check_duplicate(%State{keys: keys}, %{id: bidder_id}, key) when is_binary(key) do
     case keys do
-      %{^key => outcome} -> {:duplicate, outcome}
+      %{{^bidder_id, ^key} => outcome} -> {:duplicate, outcome}
       _ -> :new
     end
   end
 
-  defp check_duplicate(_state, _key), do: :new
+  defp check_duplicate(_state, _bidder, _key), do: :new
 
   defp validate_minimum(state, bidder, max) do
     minimum = minimum_bid(state, bidder.id)
@@ -146,7 +173,7 @@ defmodule Gavel.Auctions.Engine do
         price: price,
         ends_at: ends_at,
         bid_count: seq,
-        keys: remember(state.keys, key, outcome)
+        keys: remember(state.keys, bidder, key, outcome)
     }
 
     placement = %Placement{
@@ -198,8 +225,10 @@ defmodule Gavel.Auctions.Engine do
 
   defp extend(%State{ends_at: ends_at}, _now), do: {ends_at, false}
 
-  defp remember(keys, key, outcome) when is_binary(key), do: Map.put(keys, key, outcome)
-  defp remember(keys, _key, _outcome), do: keys
+  defp remember(keys, %{id: id}, key, outcome) when is_binary(key),
+    do: Map.put(keys, {id, key}, outcome)
+
+  defp remember(keys, _bidder, _key, _outcome), do: keys
 
   defp outcome(%State{leader: nil}), do: %{status: :unsold, winner: nil, final_price: nil}
 

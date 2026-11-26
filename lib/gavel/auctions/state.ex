@@ -41,7 +41,7 @@ defmodule Gavel.Auctions.State do
           extension_seconds: non_neg_integer(),
           status: :open | :sold | :unsold,
           bid_count: non_neg_integer(),
-          keys: %{optional(String.t()) => atom()}
+          keys: %{optional({Ecto.UUID.t(), String.t()}) => atom()}
         }
 
   @doc """

@@ -10,7 +10,7 @@ defmodule Gavel.Auctions do
   import Ecto.Query
 
   alias Gavel.Accounts.Bidder
-  alias Gavel.Auctions.{Auction, Bid, Entry, Events, Runtime, Snapshot}
+  alias Gavel.Auctions.{Auction, Bid, Engine, Entry, Events, Runtime, Snapshot}
   alias Gavel.Repo
 
   require Logger
@@ -24,6 +24,7 @@ defmodule Gavel.Auctions do
           | :invalid_amount
           | :seller_cannot_bid
           | :unknown_bidder
+          | :invalid_key
           | :unavailable
           | {:bid_too_low, pos_integer()}
 
@@ -116,11 +117,15 @@ defmodule Gavel.Auctions do
   def place_bid(auction_id, %Bidder{id: id, name: name}, max_amount, key \\ nil) do
     bidder = %{id: id, name: name}
 
-    case call(auction_id, {:place_bid, bidder, max_amount, key}) do
-      {:ok, {:ok, result}} -> {:ok, result}
-      {:ok, {:error, reason}} -> {:error, reason}
-      {:error, :closed_or_missing} -> closed_or_missing(auction_id)
-      {:error, :unavailable} -> {:error, :unavailable}
+    if Engine.valid_key?(key) do
+      case call(auction_id, {:place_bid, bidder, max_amount, key}) do
+        {:ok, {:ok, result}} -> {:ok, result}
+        {:ok, {:error, reason}} -> {:error, reason}
+        {:error, :closed_or_missing} -> closed_or_missing(auction_id)
+        {:error, :unavailable} -> {:error, :unavailable}
+      end
+    else
+      {:error, :invalid_key}
     end
   end
 
