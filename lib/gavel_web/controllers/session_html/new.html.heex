@@ -1,0 +1,22 @@
+<Layouts.app flash={@flash} current_bidder={@current_bidder}>
+  <section class="narrow">
+    <h1 class="display">Pick a name</h1>
+    <p class="lede">
+      Bidders are shown by display name. No password, no email: the server remembers
+      you with a signed cookie for this browser.
+    </p>
+
+    <.form for={@form} id="join-form" action={~p"/join"} class="stack">
+      <input type="hidden" name="return_to" value={@return_to} />
+      <.input
+        field={@form[:name]}
+        label="Display name"
+        autocomplete="nickname"
+        maxlength="40"
+        required
+        hint="2 to 40 characters."
+      />
+      <div><.button type="submit">Join</.button></div>
+    </.form>
+  </section>
+</Layouts.app>
