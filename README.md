@@ -101,6 +101,8 @@ Database settings come from `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` (defa
 - **Persist, then advance.** The server computes the new state, writes it, and only then swaps it in and replies. A failed write leaves state untouched and burns no sequence number. The cost is one Postgres round trip on the bid path.
 - **Log plus projection.** `bids` is the append-only source of truth (a trigger rejects UPDATE, DELETE and TRUNCATE). `auctions.current_price/leader_id/ends_at/bid_count` are updated in the same transaction purely so listings are cheap; tests assert the projection equals a fresh replay.
 - **Replay re-runs the rules** rather than trusting stored results. Stored result columns exist for audit and history reads. The trade-off: a future rule change must stay compatible with old logs, or logs need versioning. A log that cannot be replayed stops its process (and emits `unrecoverable`) instead of crash-looping and exhausting the supervisor's restart budget.
+- **Gap-free log, checked twice.** A trigger requires each new bid to be `max(seq) + 1` for its auction, and replay fails loudly (the process refuses to start and emits `unrecoverable`) if a stored `seq` is not exactly the next one, instead of renumbering rows.
+- **Idempotency keys are per bidder** (`auction, bidder, key` in both the engine and the unique index) and must be `[A-Za-z0-9_-]{1,64}`; anything else is `:invalid_key` and never reaches the process or the database.
 - **Stale writers.** `(auction_id, seq)` is unique. If something else appended behind a process's back, the process answers `:log_conflict`, stops abnormally and is rebuilt.
 - **Raising your own maximum does not move the price.** That matches common marketplace behaviour but means the price is history-dependent; the property tests model this explicitly.
 - **Idempotency keys are held in process memory** (rebuilt from the log on restart) with a unique index as a backstop.
@@ -108,7 +110,7 @@ Database settings come from `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` (defa
 
 ## Testing
 
-`mix test --cover`: 145 tests (2 doctests, 9 StreamData properties, the rest ExUnit), about 8 s on an Apple Silicon laptop with 8 GB, total coverage 93% (engine 98%, server 95%).
+`mix test --cover`: 156 tests (2 doctests, 9 StreamData properties, the rest ExUnit), about 8 s on an Apple Silicon laptop with 8 GB, total coverage 93% (engine 98%, server 95%).
 
 - **Properties** (`engine_property_test.exs`): random bid sequences against an independent closed-form model: leader is the highest maximum (ties to the earliest), price is monotonic and never exceeds the leader's maximum, price equals the closed form when nobody raises, end time only moves later, sequence numbers are gap-free, replay reproduces the live state, a bid is accepted exactly when it reaches the advertised minimum, a sale happens only with the reserve met.
 - **Real Postgres, real processes** (`server_test.exs`): 40 concurrent bidders into one gap-free log; two racers with equal maximums; the same idempotency key sent 10 times at once; killing the process mid-stream of concurrent bids with clients retrying (no lost or duplicated bid); crash recovery state equality; stale-writer conflict; unreplayable log; closing sold/unsold/no-bid; anti-snipe timer re-arming; bid in the gap between end time and close timer.

@@ -101,6 +101,8 @@ O banco é configurado por `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` (padr�
 - **Persistir, depois avançar.** O servidor calcula o novo estado, grava, e só então o adota e responde. Se a gravação falhar, nada muda e nenhum número de sequência é gasto. O custo é uma ida ao Postgres no caminho do lance.
 - **Log mais projeção.** `bids` é a fonte da verdade append-only (um trigger recusa UPDATE, DELETE e TRUNCATE). As colunas `current_price/leader_id/ends_at/bid_count` de `auctions` são atualizadas na mesma transação só para tornar as listagens baratas; os testes verificam que a projeção é igual a um replay novo.
 - **O replay reexecuta as regras** em vez de confiar em resultados gravados. Uma mudança futura de regra precisa continuar compatível com logs antigos, ou os logs precisariam de versão. Um log que não pode ser reexecutado para o processo (e emite `unrecoverable`) em vez de entrar em loop de falhas.
+- **Log sem lacunas, verificado duas vezes.** Um trigger exige que cada lance novo seja `max(seq) + 1` do leilão, e o replay falha (o processo se recusa a iniciar e emite `unrecoverable`) se o `seq` gravado não for exatamente o próximo, em vez de renumerar linhas.
+- **Chaves de idempotência são por participante** (`leilão, participante, chave` no engine e no índice único) e devem casar com `[A-Za-z0-9_-]{1,64}`; qualquer outra coisa vira `:invalid_key` e nunca chega ao processo nem ao banco.
 - **Escritores defasados.** `(auction_id, seq)` é único. Se algo gravou por fora, o processo responde `:log_conflict`, para de forma anormal e é reconstruído.
 - **Aumentar o próprio máximo não move o preço.** Segue o comportamento comum de marketplaces, mas faz o preço depender do histórico; os testes de propriedade modelam isso explicitamente.
 - **As chaves de idempotência ficam na memória do processo** (reconstruídas do log) com um índice único como garantia final.
@@ -108,7 +110,7 @@ O banco é configurado por `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` (padr�
 
 ## Testes
 
-`mix test --cover`: 145 testes (2 doctests, 9 propriedades com StreamData, o restante ExUnit), cerca de 8 s num laptop Apple Silicon com 8 GB, cobertura total de 93% (engine 98%, server 95%).
+`mix test --cover`: 156 testes (2 doctests, 9 propriedades com StreamData, o restante ExUnit), cerca de 8 s num laptop Apple Silicon com 8 GB, cobertura total de 93% (engine 98%, server 95%).
 
 - **Propriedades**: sequências aleatórias de lances contra um modelo independente em forma fechada (líder, preço monotônico e limitado pelo máximo, fim só avança, sequência sem lacunas, replay igual ao estado vivo, lance aceito exatamente quando atinge o mínimo anunciado, venda só com reserva atingida).
 - **Postgres e processos reais**: 40 participantes simultâneos num log sem lacunas; empate de máximos disputado; a mesma chave enviada 10 vezes ao mesmo tempo; matar o processo no meio de lances concorrentes com clientes reenviando (nenhum lance perdido ou duplicado); igualdade de estado após falha; conflito de escritor defasado; log não reexecutável; encerramento com venda, sem venda e sem lances; rearme do timer anti-snipe.
