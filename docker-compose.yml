@@ -1,0 +1,38 @@
+# One command demo: PostgreSQL plus the Gavel release.
+#
+#   echo "SECRET_KEY_BASE=$(openssl rand -base64 64 | tr -d '\n')" > .env
+#   docker compose up --build
+#
+# then open http://localhost:4000 (override with GAVEL_PORT).
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: gavel
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-gavel}
+      POSTGRES_DB: gavel
+    volumes:
+      - gavel-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gavel -d gavel"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ecto://gavel:${DB_PASSWORD:-gavel}@db/gavel
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?set SECRET_KEY_BASE, see .env.example}
+      PHX_HOST: localhost
+      PHX_URL_SCHEME: http
+      PHX_URL_PORT: ${GAVEL_PORT:-4000}
+    ports:
+      - "127.0.0.1:${GAVEL_PORT:-4000}:4000"
+    stop_grace_period: 20s
+
+volumes:
+  gavel-db:
